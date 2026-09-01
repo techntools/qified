@@ -233,8 +233,9 @@ export class ZmqTaskProvider implements TaskProvider {
 		if (this._linger !== undefined) {
 			socket.linger = this._linger;
 		}
+		const ready = this.waitForConnect(socket);
 		socket.connect(this._uri);
-		await this.waitForConnect(socket);
+		await ready;
 		const queues = new Map<string, TaskHandler[]>();
 		queues.set(queue, handlers);
 		this._workers.set(workerId, { socket, queues });
@@ -265,34 +266,69 @@ export class ZmqTaskProvider implements TaskProvider {
 	}
 
 	private async waitForConnect(socket: Dealer): Promise<void> {
-		// Resolve when ZMQ reports the dealer is reachable (`connect` or
-		// `handshake` event). Both are emitted by the underlying socket
-		// monitor once the TCP connection is up.
+		// Resolve when ZMQ reports the dealer's pipe is fully open to the
+		// router. The relevant events (in order of arrival) are:
 		//
-		// A short fallback timer covers the unlikely case where the events
-		// stream is slow to emit (e.g. mid-bind on a busy runner). Events
-		// arrive in single-digit ms on a healthy run, so 100ms is a generous
-		// upper bound.
-		const FALLBACK_TIMEOUT_MS = 100;
-		const ready = new Promise<void>((resolve) => {
+		//   `connect`        — outgoing TCP/IPC socket established
+		//   `connect:delay`  — connect succeeded after libzmq retried
+		//   `handshake`      — ZMTP handshake completed (true readiness gate)
+		//   `accept`         — peer accepted our connection
+		//
+		// We resolve on whichever arrives first. The `handshake` event is the
+		// strictest signal — after it fires, libzmq guarantees the peer's pipe
+		// is open and `router.send(...)` will not silently drop the message
+		// because the dealer is still in mid-handshake.
+		//
+		// `inproc://` is special: it is a synchronous in-process transport with
+		// no socket monitor events. The pipe is open as soon as `connect()`
+		// returns, so we resolve immediately without waiting on events.
+		//
+		// A 2-second fallback covers catastrophic failures (wrong URI, broker
+		// down) for non-inproc transports. On a healthy runner all of these
+		// events fire in single-digit ms; on cold CI runners or under load we
+		// may see hundreds of ms. If the fallback wins the race the socket is
+		// almost certainly not ready and the next `router.send` would silently
+		// drop, so we throw to fail loudly instead of producing a "received:
+		// undefined" timeout 30s later.
+		if (this._uri.startsWith("inproc://")) {
+			return;
+		}
+		const FALLBACK_TIMEOUT_MS = 2000;
+		const ready = new Promise<void>((resolve, reject) => {
 			let settled = false;
 			const events = socket.events;
-			const settle = () => {
+			const onReady = () => {
 				if (settled) {
 					return;
 				}
 				settled = true;
 				clearTimeout(timer);
-				events.off("connect", onConnect);
-				events.off("handshake", onConnect);
+				events.off("connect", onReady);
+				events.off("connect:delay", onReady);
+				events.off("handshake", onReady);
+				events.off("accept", onReady);
 				resolve();
 			};
-			const onConnect = () => {
-				settle();
+			const onTimeout = () => {
+				if (settled) {
+					return;
+				}
+				settled = true;
+				events.off("connect", onReady);
+				events.off("connect:delay", onReady);
+				events.off("handshake", onReady);
+				events.off("accept", onReady);
+				reject(
+					new Error(
+						`Timed out after ${FALLBACK_TIMEOUT_MS}ms waiting for dealer socket to connect to router`,
+					),
+				);
 			};
-			const timer = setTimeout(settle, FALLBACK_TIMEOUT_MS);
-			events.on("connect", onConnect);
-			events.on("handshake", onConnect);
+			const timer = setTimeout(onTimeout, FALLBACK_TIMEOUT_MS);
+			events.on("connect", onReady);
+			events.on("connect:delay", onReady);
+			events.on("handshake", onReady);
+			events.on("accept", onReady);
 		});
 		await ready;
 	}
@@ -534,6 +570,40 @@ export class ZmqTaskProvider implements TaskProvider {
 		} catch {
 			// Socket already closed or close raced with shutdown.
 		}
+	}
+
+	/**
+	 * Clear all handler/task/worker state and re-enable the provider without
+	 * tearing down the bound router. Intended for tests that reuse a single
+	 * provider across multiple cases; production code should call `disconnect()`
+	 * and construct a new instance instead.
+	 */
+	public async reset(): Promise<void> {
+		// Close any active workers but keep the router bound so the next
+		// dequeue/enqueue can reuse the inproc transport without rebinding.
+		const workersToClose = [...this._workers.values()];
+		this._workers.clear();
+		for (const tasks of this._tasks.values()) {
+			for (const pending of tasks.values()) {
+				if (pending.timeoutHandle) {
+					clearTimeout(pending.timeoutHandle);
+				}
+			}
+		}
+		this._taskHandlers.clear();
+		this._tasks.clear();
+		for (const worker of workersToClose) {
+			this.closeSocket(worker.socket);
+		}
+		this._active = true;
+		this._closed = false;
+		// Restore constructor defaults so tests that mutate these fields do
+		// not leak into siblings. The default URI is preserved so the bound
+		// router stays reachable.
+		this._id = defaultZmqTaskId;
+		this._timeout = defaultTaskTimeout;
+		this._retries = defaultTaskRetries;
+		this._deadLetterQueueName = undefined;
 	}
 
 	public async disconnect(): Promise<void> {
