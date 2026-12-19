@@ -176,4 +176,74 @@ describe("ZmqMessageProvider", () => {
 
 		await provider.disconnect();
 	});
+
+	test("should ignore a message frame with an empty payload", async () => {
+		const provider = new ZmqMessageProvider({ uri: "tcp://localhost:5561" });
+		let calls = 0;
+		await provider.subscribe("empty-topic", {
+			id: "empty-handler",
+			async handler() {
+				calls++;
+			},
+		});
+
+		await new Promise<void>((resolve) => {
+			setTimeout(resolve, 100);
+		});
+
+		// Send only the topic frame. The subscriber loop receives a falsy
+		// payload and must skip it instead of throwing on JSON.parse.
+		const publisher = (
+			provider as unknown as {
+				_publisher: { send: (frames: unknown) => Promise<void> };
+			}
+		)._publisher;
+		await publisher.send(["empty-topic"]);
+
+		await new Promise<void>((resolve) => {
+			setTimeout(resolve, 100);
+		});
+
+		expect(calls).toBe(0);
+
+		await provider.disconnect();
+	});
+
+	test("should drop messages for a topic with no registered handlers", async () => {
+		const provider = new ZmqMessageProvider({ uri: "tcp://localhost:5562" });
+		let calls = 0;
+		// Subscribing to "" registers a catch-all prefix filter so the socket
+		// receives the message, but the handler map has no entry for the
+		// published topic and the lookup falls back to an empty list.
+		await provider.subscribe("", {
+			id: "catch-all-handler",
+			async handler() {
+				calls++;
+			},
+		});
+
+		await new Promise<void>((resolve) => {
+			setTimeout(resolve, 100);
+		});
+
+		await provider.publish("unhandled-topic", { id: "1", data: "test" });
+
+		await new Promise<void>((resolve) => {
+			setTimeout(resolve, 100);
+		});
+
+		expect(calls).toBe(0);
+
+		await provider.disconnect();
+	});
+
+	test("should ignore unsubscribe by id for an unknown topic", async () => {
+		const provider = new ZmqMessageProvider({ uri: "tcp://localhost:5563" });
+
+		await provider.unsubscribe("never-subscribed", "some-id");
+
+		expect(provider.subscriptions.has("never-subscribed")).toBe(false);
+
+		await provider.disconnect();
+	});
 });

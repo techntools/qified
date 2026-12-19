@@ -6,6 +6,23 @@ import {
 	type TopicHandler,
 } from "qified";
 import { Publisher, Subscriber } from "zeromq";
+import {
+	defaultTaskRetries,
+	defaultTaskTimeout,
+	defaultZmqTaskId,
+	defaultZmqTaskUri,
+	ZmqTaskProvider,
+	type ZmqTaskProviderOptions,
+} from "./task.js";
+
+export {
+	defaultTaskRetries,
+	defaultTaskTimeout,
+	defaultZmqTaskId,
+	defaultZmqTaskUri,
+	ZmqTaskProvider,
+	type ZmqTaskProviderOptions,
+};
 
 /**
  * Configuration options for the ZeroMQ message provider.

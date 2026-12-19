@@ -38,12 +38,12 @@
   "author": "Jared Wray <me@jaredwray.com>",
   "license": "MIT",
   "dependencies": {
-    "zeromq": "^6.5.0"
+    "hookified": "^3.0.1",
+    "zeromq": "^6.8.0"
   },
   "peerDependencies": {
     "qified": "workspace:^"
   },
-  "devDependencies": {},
   "files": [
     "dist",
     "LICENSE"
